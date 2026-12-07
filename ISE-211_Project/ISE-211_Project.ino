@@ -1,6 +1,6 @@
 #include <DHT.h>
 
-// DHT11 DATA pin (D12)
+// DHT11 DATA pin (D13)
 #define DHTPIN 15 
 // Sensor type: DHT11
 #define DHTTYPE DHT11
