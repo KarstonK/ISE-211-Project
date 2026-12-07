@@ -1,12 +1,15 @@
 // Common
 #pragma once
+#include "sensor_reading.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <string>
 #include <stdexcept>
 
 // Extra for sensor logger
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <vector>
 #include <optional>
 #include <iomanip>
@@ -108,21 +111,20 @@ private:
     Config cfg_;
 };
 
-using TimePoint = chrono::system_clock::time_point;
-
-struct SensorReading {
-    TimePoint timestamp;
-    float     temperature;
-    float     humidity;
-};
-
 class SensorDataLogger : public JsonFileBase {
 public:
     struct Average {
-        float  temperature;
-        float  humidity;
-        size_t sampleCount;
+        float           temperature;
+        float           humidity;
+        size_t          sampleCount;
+        chrono::seconds covered;  // How much of the window the readings cover
     };
+
+    // Readings further apart than this are treated as a gap with no data
+    // (e.g. the ESP was off), rather than stretching the readings across it
+    static constexpr chrono::minutes MAX_GAP{10};
+    // Time a reading counts for when it has no neighbour within MAX_GAP
+    static constexpr chrono::seconds LONE_READING_SPAN{60};
 
     explicit SensorDataLogger(string path) : JsonFileBase(move(path)) {}
 
@@ -136,7 +138,23 @@ public:
 
     // Receive a new live reading
     void addReading(float temperature, float humidity, TimePoint ts = chrono::system_clock::now()) {
-        readings_.push_back({ts, temperature, humidity});
+        addReading(SensorReading{ts, temperature, humidity});
+    }
+
+    // Add a reading with its own timestamp, kept in time order.
+    // Invalid readings (failed sensor reads) are skipped: they are never stored.
+    void addReading(const SensorReading& r) {
+        if (!r.valid || !isfinite(r.temperature) || !isfinite(r.humidity)) return;
+        // Usually goes at the end; buffered readings from the ESP may be slightly older
+        auto pos = upper_bound(readings_.begin(), readings_.end(), r.timestamp,
+                               [](TimePoint t, const SensorReading& x) { return t < x.timestamp; });
+        readings_.insert(pos, r);
+    }
+
+    // Add a batch of readings (e.g. the ESP's backlog) and save once
+    void addReadingsAndSave(const vector<SensorReading>& batch) {
+        for (const auto& r : batch) addReading(r);
+        save();
     }
 
     // Add reading and immediately save to disk
@@ -145,22 +163,47 @@ public:
         save();
     }
 
-    // Average over [from, to)
+    // Time-weighted average over [from, to)
+    // Readings are taken every 2 s while the computer is connected and every
+    // 60 s while the ESP is buffering, so a plain mean would over-count the
+    // connected periods. Instead each reading stands for the time from halfway
+    // to the previous reading to halfway to the next one (clipped to the window).
     // Returns nullopt if there's no data.
     optional<Average> average(TimePoint from, TimePoint to) const {
-        double sumT = 0.0, sumH = 0.0;
-        size_t n = 0;
-        for (const auto& r : readings_) {
-            if (r.timestamp >= from && r.timestamp < to) {
-                sumT += r.temperature;
-                sumH += r.humidity;
-                ++n;
-            }
-        }
-        if (n == 0) {
+        const auto byTime = [](const SensorReading& x, TimePoint t) { return x.timestamp < t; };
+        const auto first = lower_bound(readings_.begin(), readings_.end(), from, byTime);
+        const auto last  = lower_bound(readings_.begin(), readings_.end(), to,   byTime);
+        if (first == last) {
             return nullopt;
         }
-        return Average{ static_cast<float>(sumT / n), static_cast<float>(sumH / n), n };
+
+        double sumT = 0.0, sumH = 0.0, sumW = 0.0;
+        for (auto it = first; it != last; ++it) {
+            auto [start, end] = span(it);
+            start = max(start, from);
+            end   = min(end, to);
+            const double w = max(0.0, chrono::duration<double>(end - start).count());
+            sumT += it->temperature * w;
+            sumH += it->humidity * w;
+            sumW += w;
+        }
+
+        const size_t n = static_cast<size_t>(last - first);
+        if (sumW <= 0.0) {
+            // Only possible with identical timestamps: fall back to a plain mean
+            sumT = sumH = 0.0;
+            for (auto it = first; it != last; ++it) {
+                sumT += it->temperature;
+                sumH += it->humidity;
+            }
+            sumW = static_cast<double>(n);
+        }
+        return Average{
+            static_cast<float>(sumT / sumW),
+            static_cast<float>(sumH / sumW),
+            n,
+            chrono::duration_cast<chrono::seconds>(chrono::duration<double>(sumW))
+        };
     }
 
     // Average over the last "window" before "end"
@@ -195,9 +238,35 @@ protected:
             r.humidity    = item.value("humidity",    0.0f);
             readings_.push_back(r);
         }
+        stable_sort(readings_.begin(), readings_.end(),
+                    [](const SensorReading& a, const SensorReading& b) { return a.timestamp < b.timestamp; });
     }
 
 private:
+    // The stretch of time a reading stands for (see average())
+    pair<TimePoint, TimePoint> span(vector<SensorReading>::const_iterator it) const {
+        using Dur = TimePoint::duration;
+        // Half the gap to a neighbour, or nothing if the gap is too long
+        const auto halfGap = [](TimePoint a, TimePoint b) -> optional<Dur> {
+            const Dur gap = b - a;
+            if (gap > MAX_GAP) return nullopt;
+            return gap / 2;
+        };
+
+        optional<Dur> before, after;
+        if (it != readings_.begin())       before = halfGap(prev(it)->timestamp, it->timestamp);
+        if (next(it) != readings_.end())   after  = halfGap(it->timestamp, next(it)->timestamp);
+
+        // At an edge (first/last reading, or next to a gap) assume the same
+        // spacing as on the other side
+        if (!before && !after) {
+            before = after = chrono::duration_cast<Dur>(LONE_READING_SPAN) / 2;
+        }
+        if (!before) before = after;
+        if (!after)  after  = before;
+        return {it->timestamp - *before, it->timestamp + *after};
+    }
+
     static string toIso8601(TimePoint tp) {
         const time_t t  = chrono::system_clock::to_time_t(tp);
         const auto ms = chrono::duration_cast<chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;

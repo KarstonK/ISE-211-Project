@@ -4,6 +4,8 @@ This repo contains the Arduino code (ISE-211_Project folder) which simply reads 
 
 The code for the computer is a little more complicated. First, it will load a json config file. Next, it will load the json logger and print out the average over tha last 24 hours. Finally, the main loop will run, which will read the sensor, send alerts if needed, and save the reading to the logger. The serial reader connection will automatically connect and reconnect as needed.
 
+If the computer goes away (cable unplugged, program closed, computer asleep), the ESP switches from one reading every 2 seconds to one every 60 seconds, and stores up to 16384 of them in RAM (about 11 days; the oldest are dropped after that). When the computer is back, the ESP sends them in batches, and each reading is deleted from the ESP only after the computer confirms it has been saved. Failed sensor reads are sent too, so they are reported, but they are never saved to the log. The ESP needs its own power supply for this to work while unplugged from the computer. Averages are time-weighted, so the frequent readings taken while connected don't outweigh the once-a-minute ones, and gaps of more than 10 minutes with no readings are left out.
+
 Additionally, the computer code will only work on a Windows computer. If you switch to using the fake serial reader class, and likely comment out a few lines, you could probably get something working. Linux support will be added only if it is deemed needed.
 
 ## Initial overview

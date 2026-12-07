@@ -20,20 +20,28 @@ int main() {
     SensorDataLogger logger("sensor_log.json");
     logger.loadHistory();
 
-    // Get yesterday's average
-    auto avg = logger.averageLast(chrono::hours(24));
-    printf("Yesterday's average: ");
-    if (avg) {
-        printf("Temperature: %.2f, Humidity: %.2f\n", avg.value().temperature, avg.value().humidity);
-    } else {
-        printf("No data available\n");
-    }
-
     // Create ESP's serial reader
     SerialReader reader(cfg.config().port, cfg.config().baud);
     //FakeReader reader;
 
+    // Yesterday's average is printed once, after the readings the ESP buffered
+    // while the computer was away have been saved (right away for FakeReader)
+    bool averagePrinted = false;
+
     while (true) {
+        if (!averagePrinted && reader.synced()) {
+            auto avg = logger.averageLast(chrono::hours(24));
+            printf("Yesterday's average: ");
+            if (avg) {
+                printf("Temperature: %.2f, Humidity: %.2f (%zu readings covering %.1f hours)\n",
+                       avg.value().temperature, avg.value().humidity, avg.value().sampleCount,
+                       avg.value().covered.count() / 3600.0);
+            } else {
+                printf("No data available\n");
+            }
+            averagePrinted = true;
+        }
+
         // Read the sensor data
         auto result = reader.read();
 
@@ -43,16 +51,31 @@ int main() {
             continue;
         }
 
-        // If the read was successful, print the sensor data
-        auto [temperature, humidity] = result.value();
-        printf("[DATA] Temperature: %.2f", temperature);
-        printf(", Humidity: %.2f\n", humidity);
+        // Usually one reading, more when the ESP sends what it buffered while disconnected
+        const auto& readings = result.value();
+        if (readings.size() > 1) {
+            printf("[SYNC] Received %zu buffered readings\n", readings.size());
+        }
 
-        // Alert if any reading is out of range
-        tempSensor.test(temperature);
-        humSensor.test(humidity);
+        for (const auto& r : readings) {
+            const string when = formatLocalTime(r.timestamp);
 
-        // Log the reading
-        logger.addReadingAndSave(temperature, humidity);
+            // Failed sensor reads are reported, but not saved
+            if (!r.valid) {
+                printf("[ERROR] %s Sensor read failed (not saved)\n", when.c_str());
+                continue;
+            }
+
+            printf("[DATA] %s Temperature: %.2f", when.c_str(), r.temperature);
+            printf(", Humidity: %.2f\n", r.humidity);
+
+            // Alert if any reading is out of range
+            tempSensor.test(r.temperature);
+            humSensor.test(r.humidity);
+        }
+
+        // Log and acknowledge the valid readings
+        logger.addReadingsAndSave(readings);
+        reader.acknowledge();
     }
 }
